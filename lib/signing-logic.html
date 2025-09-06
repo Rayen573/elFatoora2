@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"/>
+<title>Click-to-Sign TEIF (El Fatoora ready)</title>
+<script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
+<!-- load nexu client script (if you use a local file, adjust path) -->
+<script>
+ // If you used nexu.js on 9795: uncomment to load dynamically (optional)
+ // var s = document.createElement('script'); s.src = 'http://localhost:9795/nexu.js'; document.head.appendChild(s);
+</script>
+<style>
+  body{font-family:system-ui,Segoe UI,Arial;padding:18px;max-width:980px;margin:auto}
+  h2{margin-top:0}
+  label{display:block;margin-top:12px}
+  textarea{width:100%;height:220px;font-family:monospace}
+  #log{height:180px;overflow:auto;background:#111;color:#bfb;padding:8px;border-radius:6px}
+  .row{display:flex;gap:10px;align-items:center}
+  button{padding:8px 12px}
+</style>
+</head>
+<body>
+  <h2>Click → Sign → Download (TEIF / El Fatoora)</h2>
+  <p>This tool canonicalizes & signs a TEIF XML according to El Fatoora XAdES-B rules. Requirements: Node helper (port 3000) and NexU/TunSign (port 9795).</p>
+
+  <label>Choose TEIF XML (unsigned): <input id="xmlFile" type="file" accept=".xml"/></label>
+
+  <div class="row" style="margin-top:10px">
+    <button id="signBtn">Sign & Download (Click)</button>
+    <button id="showXmlBtn">Show unsigned XML</button>
+    <div id="status"></div>
+  </div>
+
+  <h3>Logs</h3>
+  <pre id="log"></pre>
+
+  <h3>Signed XML (preview)</h3>
+  <textarea id="signedPreview" placeholder="After signing the signed XML will appear here..."></textarea>
+
+<script>
+// ---- utils ----
+const logEl = document.getElementById('log');
+function log(s){ const t = new Date().toISOString().replace('T',' ').replace('Z',''); logEl.textContent += `[${t}] ${s}\n`; logEl.scrollTop = logEl.scrollHeight; }
+function b64EncodeUtf8(str){ return btoa(unescape(encodeURIComponent(str))); }
+function b64DecodeToBytes(b64){ return Uint8Array.from(atob(b64), c=>c.charCodeAt(0)); }
+async function sha1Base64FromBase64Cert(certB64){
+  const bytes = b64DecodeToBytes(certB64);
+  const hash = await crypto.subtle.digest('SHA-1', bytes);
+  return btoa(String.fromCharCode(...new Uint8Array(hash)));
+}
+function downloadFile(filename, text){
+  const blob = new Blob([text], { type: 'application/xml;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; document.body.appendChild(a); a.click();
+  setTimeout(()=>{ URL.revokeObjectURL(url); a.remove(); }, 5000);
+}
+
+// ---- main flow ----
+let unsignedXml = null;
+
+document.getElementById('xmlFile').addEventListener('change', async (ev)=>{
+  const f = ev.target.files[0];
+  if(!f) return;
+  unsignedXml = await f.text();
+  log(`Loaded unsigned XML "${f.name}" (${unsignedXml.length} bytes)`);
+});
+
+document.getElementById('showXmlBtn').addEventListener('click', ()=>{
+  if(!unsignedXml){ alert('No XML loaded'); return; }
+  const w = window.open('', '_blank');
+  w.document.write('<pre>' + escapeHtml(unsignedXml) + '</pre>');
+});
+
+document.getElementById('signBtn').addEventListener('click', async ()=>{
+  try{
+    log('=== START SIGNING ===');
+    if(!unsignedXml){ alert('Please choose the TEIF unsigned XML file first.'); return; }
+
+    // 1) Ask NexU for certificate list (/rest/certificates) and pick active cert.
+    log('Requesting certificate from NexU (POST /rest/certificates)...');
+    let certRes;
+    try {
+      certRes = await fetch('http://localhost:9795/rest/certificates', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({})
+      }).then(r=>r.json());
+    } catch(e){
+      log('ERROR contacting NexU: ' + e);
+      alert('Cannot reach NexU at http://localhost:9795. Start TunSign/NexU.');
+      return;
+    }
+    if(!certRes.success || !certRes.response){ log('No certificate response from NexU.'); alert('No certificate available on NexU'); return; }
+    const tokenId = certRes.response.tokenId.id;
+    const keyId = certRes.response.keyId;
+    const certB64 = certRes.response.certificate;
+    log('Certificate retrieved: keyId=' + keyId);
+
+    // 2) Prepare SigningCertificate data: SHA-1 digest of cert, and IssuerSerial DER (server).
+    const certSha1B64 = await sha1Base64FromBase64Cert(certB64);
+    log('Cert SHA-1 (base64): ' + certSha1B64);
+
+    log('Request issuer-serial DER from helper (POST /issuer-serial)...');
+    const issuerRes = await fetch('http://localhost:3000/issuer-serial', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ certificate: certB64 })
+    }).then(r=>r.json());
+    if(issuerRes.error){ log('issuer-serial error: ' + issuerRes.error); alert('issuer-serial error'); return; }
+    const issuerSerialDerB64 = issuerRes.issuerSerialBase64;
+    log('IssuerSerialV2 DER (base64) length=' + (issuerSerialDerB64||'').length);
+
+    // 3) Build <xades:SignedProperties> complete block to be canonicalized by server
+    // We'll build minimal SignedProperties that matches spec and your earlier samples
+    const signingTime = new Date().toISOString();
+    const signedPropsXml = buildSignedProperties(certSha1B64, issuerSerialDerB64, signingTime);
+    log('Built SignedProperties xml (len=' + signedPropsXml.length + ')');
+
+    // 4) Canonicalize SignedProperties -> get digest
+    log('Canonicalize SignedProperties via /canonicalize ...');
+    const spRes = await fetch('http://localhost:3000/canonicalize', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ xml: signedPropsXml })
+    }).then(r=>r.json());
+    if(spRes.error){ log('canonicalize SignedProperties error: ' + spRes.error); alert('canonicalize SignedProperties error'); return; }
+    const signedPropsDigestB64 = spRes.digestSha256;
+    log('SignedProperties digest (base64): ' + signedPropsDigestB64);
+
+    // 5) Canonicalize document with transforms -> get document digest
+    log('Canonicalize full document with TEIF transforms via /canonicalize-document ...');
+    const docRes = await fetch('http://localhost:3000/canonicalize-document', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ xml: unsignedXml })
+    }).then(r=>r.json());
+    if(docRes.error){ log('canonicalize-document error: ' + docRes.error); alert('canonicalize-document error'); return; }
+    const docDigestB64 = docRes.digestSha256;
+    log('Document digest (base64): ' + docDigestB64);
+
+    // 6) Build ds:SignedInfo with both digest values
+    log('Building ds:SignedInfo with digests...');
+    const signedInfoXml = buildSignedInfo(docDigestB64, signedPropsDigestB64);
+    log('SignedInfo (raw) length=' + signedInfoXml.length);
+
+    // 7) Canonicalize SignedInfo (server)
+    log('Canonicalize SignedInfo via /canonicalize ...');
+    const siRes = await fetch('http://localhost:3000/canonicalize', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ xml: signedInfoXml })
+    }).then(r=>r.json());
+    if(siRes.error){ log('canonicalize SignedInfo error: ' + siRes.error); alert('canonicalize SignedInfo error'); return; }
+    const signedInfoCanonical = siRes.canonical;
+    log('SignedInfo canonical length=' + signedInfoCanonical.length);
+
+    // 8) Send canonical SignedInfo to NexU /rest/sign (Base64)
+    const signedInfoB64 = b64EncodeUtf8(signedInfoCanonical);
+    log('Calling NexU /rest/sign...');
+    const signResp = await fetch('http://localhost:9795/rest/sign', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        tokenId: { id: tokenId },
+        keyId: keyId,
+        toBeSigned: { bytes: signedInfoB64 },
+        digestAlgorithm: 'SHA256'
+      })
+    }).then(r=>r.json());
+    if(!signResp.success || !signResp.response || !signResp.response.signatureValue){
+      log('NexU sign failed: ' + JSON.stringify(signResp));
+      alert('NexU signing failed. See logs.');
+      return;
+    }
+    const signatureValueB64 = signResp.response.signatureValue;
+    log('Signature obtained (base64 length=' + signatureValueB64.length + ')');
+
+    // 9) Build final ds:Signature including SignedInfo (non-canonical form), SignatureValue, KeyInfo and QualifyingProperties
+    log('Assembling final ds:Signature block...');
+    const dsSignatureXml = buildDsSignature(signedInfoXml, signatureValueB64, certB64, signedPropsXml);
+
+    // 10) Insert ds:Signature into TEIF: place before </TEIF>
+    log('Inserting ds:Signature into TEIF and normalizing to one-line per spec...');
+    const teifOneLine = unsignedXml.trim();
+    const finalXml = teifOneLine.replace(/<\/TEIF>/i, dsSignatureXml + '</TEIF>');
+
+    // 11) Output and download
+    document.getElementById('signedPreview').value = finalXml;
+    downloadFile('signed_teif.xml', finalXml);
+    log('Signed TEIF ready and downloaded. You can submit this to El Fatoora (production).');
+    log('=== DONE ===');
+
+  }catch(err){
+    console.error(err);
+    log('ERROR: ' + (err && err.message ? err.message : String(err)));
+    alert('Signing failed — check logs.');
+  }
+});
+
+// ---- helpers to build XML blocks ----
+
+function buildSignedProperties(certSha1B64, issuerSerialDerB64, signingTimeIso){
+  // SignedProperties per spec: include SigningTime, SigningCertificateV2 (CertDigest sha1 + IssuerSerialV2 DER base64),
+  // SignaturePolicyIdentifier and SignerRole as in PDF.
+  return `
+<xades:SignedProperties Id="xades-SigFrs" xmlns:xades="http://uri.etsi.org/01903/v1.3.2#">
+  <xades:SignedSignatureProperties>
+    <xades:SigningTime>${signingTimeIso}</xades:SigningTime>
+    <xades:SigningCertificateV2>
+      <xades:Cert>
+        <xades:CertDigest>
+          <ds:DigestMethod xmlns:ds="http://www.w3.org/2000/09/xmldsig#" Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"/>
+          <ds:DigestValue xmlns:ds="http://www.w3.org/2000/09/xmldsig#">${certSha1B64}</ds:DigestValue>
+        </xades:CertDigest>
+        <xades:IssuerSerialV2>${issuerSerialDerB64}</xades:IssuerSerialV2>
+      </xades:Cert>
+    </xades:SigningCertificateV2>
+    <xades:SignaturePolicyIdentifier>
+      <xades:SignaturePolicyId>
+        <xades:SigPolicyId>
+          <xades:Identifier Qualifier="OIDasURN">urn:2.16.788.1.2.1</xades:Identifier>
+          <xades:Description>Politique de signature de la facture electronique</xades:Description>
+        </xades:SigPolicyId>
+        <xades:SigPolicyHash>
+          <ds:DigestMethod xmlns:ds="http://www.w3.org/2000/09/xmldsig#" Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+          <ds:DigestValue xmlns:ds="http://www.w3.org/2000/09/xmldsig#">dJfuvjtlkeBfLBKUf142staW57x6LpSKGIfzWvohY3E=</ds:DigestValue>
+        </xades:SigPolicyHash>
+        <xades:SigPolicyQualifiers>
+          <xades:SigPolicyQualifier>
+            <xades:SPURI>http://www.tradenet.com.tn/portal/telechargerTelechargement?lien=Politique_de_Signature_de_la_facture_electronique.pdf</xades:SPURI>
+          </xades:SigPolicyQualifier>
+        </xades:SigPolicyQualifiers>
+      </xades:SignaturePolicyId>
+    </xades:SignaturePolicyIdentifier>
+    <xades:SignerRoleV2>
+      <xades:ClaimedRoles>
+        <xades:ClaimedRole>Fournisseur</xades:ClaimedRole>
+      </xades:ClaimedRoles>
+    </xades:SignerRoleV2>
+  </xades:SignedSignatureProperties>
+  <xades:SignedDataObjectProperties>
+    <xades:DataObjectFormat ObjectReference="#r-id-frs">
+      <xades:MimeType>application/octet-stream</xades:MimeType>
+    </xades:DataObjectFormat>
+  </xades:SignedDataObjectProperties>
+</xades:SignedProperties>`.trim();
+}
+
+function buildSignedInfo(docDigestB64, signedPropsDigestB64){
+  // Keep the same structure expected by El Fatoora (reference id and transforms)
+  return `
+<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+  <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+  <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+  <ds:Reference Id="r-id-frs" URI="">
+    <ds:Transforms>
+      <ds:Transform Algorithm="http://www.w3.org/TR/1999/REC-xpath-19991116">
+        <ds:XPath>not(ancestor-or-self::ds:Signature)</ds:XPath>
+      </ds:Transform>
+      <ds:Transform Algorithm="http://www.w3.org/TR/1999/REC-xpath-19991116">
+        <ds:XPath>not(ancestor-or-self::RefTtnVal)</ds:XPath>
+      </ds:Transform>
+      <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+    </ds:Transforms>
+    <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+    <ds:DigestValue>${docDigestB64}</ds:DigestValue>
+  </ds:Reference>
+  <ds:Reference Type="http://uri.etsi.org/01903#SignedProperties" URI="#xades-SigFrs">
+    <ds:Transforms>
+      <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+    </ds:Transforms>
+    <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+    <ds:DigestValue>${signedPropsDigestB64}</ds:DigestValue>
+  </ds:Reference>
+</ds:SignedInfo>`.trim();
+}
+
+function buildDsSignature(signedInfoXml, signatureValueB64, certB64, qualifyingPropsXml){
+  // Note: signedInfoXml should be the non-canonical human readable form included into Signature element.
+  return `
+<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#" Id="SigFrs">
+  ${signedInfoXml}
+  <ds:SignatureValue Id="value-SigFrs">${signatureValueB64}</ds:SignatureValue>
+  <ds:KeyInfo>
+    <ds:X509Data>
+      <ds:X509Certificate>${certB64}</ds:X509Certificate>
+    </ds:X509Data>
+  </ds:KeyInfo>
+  <ds:Object>
+    <xades:QualifyingProperties xmlns:xades="http://uri.etsi.org/01903/v1.3.2#" Target="#SigFrs">
+      ${qualifyingPropsXml}
+    </xades:QualifyingProperties>
+  </ds:Object>
+</ds:Signature>`.trim();
+}
+
+function escapeHtml(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+</script>
+</body>
+</html>
